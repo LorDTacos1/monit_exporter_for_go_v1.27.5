@@ -46,7 +46,7 @@ Voici les changements appliqués au projet d'origine pour assurer la compilation
 ## Prérequis et compilation (Go 1.27.5)
 
  Go : version `1.27.5` (ou supérieure dans la branche 1.27)
- Monit : serveur HTTP Monit actif (par défaut sur `http://localhost:2812`)
+ Monit : serveur HTTP Monit actif
 
 ### Installation et build depuis ce fork
 
