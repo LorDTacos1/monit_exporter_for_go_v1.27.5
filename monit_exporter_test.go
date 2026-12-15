@@ -3,122 +3,108 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
-	"fmt"
-	"io/ioutil"
-	"time"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
-const (
-	monitStatus = `<?xml version="1.0" encoding="ISO-8859-1"?><monit><server><id>acfbb9e9118e68d3754761a79d3aae16</id><incarnation>1504605214</incarnation><version>5.23.0</version><uptime>136736</uptime><poll>60</poll><startdelay>0</startdelay><localhostname>fc566edc8b68</localhostname><controlfile>/opt/monit/etc/monitrc</controlfile><httpd><address>172.17.0.2</address><port>2812</port><ssl>0</ssl></httpd></server><platform><name>Linux</name><release>4.9.27-moby</release><version>#1 SMP Thu May 11 04:01:18 UTC 2017</version><machine>x86_64</machine><cpu>4</cpu><memory>2046768</memory><swap>1048572</swap></platform><service type="5"><name>fc566edc8b68</name><collected_sec>1505209672</collected_sec><collected_usec>23215</collected_usec><status>0</status><status_hint>0</status_hint><monitor>1</monitor><monitormode>0</monitormode><onreboot>0</onreboot><pendingaction>0</pendingaction><system><load><avg01>0.00</avg01><avg05>0.00</avg05><avg15>0.00</avg15></load><cpu><user>0.1</user><system>0.1</system><wait>0.1</wait></cpu><memory><percent>6.5</percent><kilobyte>133628</kilobyte></memory><swap><percent>0.0</percent><kilobyte>0</kilobyte></swap></system></service></monit>`
-	monitServiceName = `fc566edc8b68`
-	monitUser = `user`
-	monitPassword = `password`
-)
+const sampleMonitXML = `<?xml version="1.0" encoding="ISO-8859-1"?>
+<monit>
+  <service type="5">
+    <name>server-host</name>
+    <status>0</status>
+    <monitor>1</monitor>
+  </service>
+  <service type="3">
+    <name>nginx</name>
+    <status>0</status>
+    <monitor>1</monitor>
+  </service>
+</monit>`
 
-func TestMonitStatus(t *testing.T) {
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(monitStatus))
-	})
-	server := httptest.NewServer(handler)
-	config := ParseConfig()
-	config.monit_scrape_uri = server.URL
-	e, err := NewExporter(config)
+func TestParseMonitStatus(t *testing.T) {
+	parsed, err := ParseMonitStatus([]byte(sampleMonitXML))
 	if err != nil {
-		t.Error("Unexpected error during exporter creation")
+		t.Fatalf("unexpected parse error: %v", err)
 	}
-	err = e.scrape()
-	if err != nil {
-		t.Error("Unexpected execution error:", err)
+	if len(parsed.MonitServices) != 2 {
+		t.Fatalf("expected 2 services, got %d", len(parsed.MonitServices))
+	}
+	if parsed.MonitServices[0].Name != "server-host" || parsed.MonitServices[0].Type != 5 {
+		t.Errorf("unexpected first service: %+v", parsed.MonitServices[0])
+	}
+	if parsed.MonitServices[1].Name != "nginx" || parsed.MonitServices[1].Type != 3 {
+		t.Errorf("unexpected second service: %+v", parsed.MonitServices[1])
 	}
 }
 
-func TestFieldsParsing(t *testing.T) {
-	parsedData, err := ParseMonitStatus([]byte(monitStatus))
-	if err != nil {
-		t.Error("Unable to parse XML:", err)
+func TestExporterScrapeSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "admin" || pass != "secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/xml; charset=ISO-8859-1")
+		_, _ = w.Write([]byte(sampleMonitXML))
+	}))
+	defer server.Close()
+
+	cfg := &Config{
+		listen_address:   "localhost:9388",
+		metrics_path:     "/metrics",
+		ignore_ssl:       false,
+		monit_scrape_uri: server.URL,
+		monit_user:       "admin",
+		monit_password:   "secret",
 	}
-	if parsedData.MonitServices[0].Name != monitServiceName {
-		t.Errorf("want Name  %d, have %d.", monitServiceName, parsedData.MonitServices[0].Name)
+
+	exp, err := NewExporter(cfg)
+	if err != nil {
+		t.Fatalf("NewExporter failed: %v", err)
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(exp)
+
+	expected := `
+# HELP monit_exporter_up Monit status availability
+# TYPE monit_exporter_up gauge
+monit_exporter_up 1
+# HELP monit_exporter_service_check Monit service check info
+# TYPE monit_exporter_service_check gauge
+monit_exporter_service_check{check_name="nginx",monitored="1",type="program with pidfile"} 0
+monit_exporter_service_check{check_name="server-host",monitored="1",type="system"} 0
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(expected)); err != nil {
+		t.Fatalf("metrics mismatch: %v", err)
 	}
 }
 
-func TestMonitUnavailable(t *testing.T) {
-	mConfig := &Config{
-		monit_scrape_uri: "http://localhost:1/status",
+func TestExporterScrapeFailureSetsUpZero(t *testing.T) {
+	cfg := &Config{
+		listen_address:   "localhost:9388",
+		metrics_path:     "/metrics",
+		ignore_ssl:       false,
+		monit_scrape_uri: "http://127.0.0.1:0/_status?format=xml&level=full",
 	}
-	e, err := NewExporter(mConfig)
-	if err != nil {
-		t.Error("Unexpected error during exporter creation")
-	}
-	err = e.scrape()
-	if err == nil {
-		t.Error("Unexpected succsessful execution")
-	}
-}
 
-func TestHttpQueryExporter(t *testing.T) {
-	go main()
-	time.Sleep(50 * time.Millisecond)
-	address := "127.0.0.1:9388"
-	resp, err := http.Get(fmt.Sprintf("http://%s/metrics", address))
+	exp, err := NewExporter(cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NewExporter failed: %v", err)
 	}
-	b, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		t.Error(err)
-	}
-	if err := resp.Body.Close(); err != nil {
-		t.Error(err)
-	}
-	if want, have := http.StatusOK, resp.StatusCode; want != have {
-		t.Errorf("want /metrics status code %d, have %d. Body:\n%s", want, have, b)
-	}
-}
 
-func AuthHandler(w http.ResponseWriter, r *http.Request)  {
-	user, pass, _ := r.BasicAuth()
-	if user == monitUser && pass == monitPassword {
-		w.Write([]byte(monitStatus))
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(exp)
 
-	} else {
-		http.Error(w, "Unauthorized.", 401)
-	}
-}
-
-func TestBasicAuth(t *testing.T) {
-	handler := http.HandlerFunc(AuthHandler)
-	server := httptest.NewServer(handler)
-	config := ParseConfig()
-	config.monit_scrape_uri = server.URL
-	config.monit_user = monitUser
-	config.monit_password = monitPassword
-	e, err := NewExporter(config)
-	if err != nil {
-		t.Error("Unexpected error during exporter creation")
-	}
-	err = e.scrape()
-	if err != nil {
-		t.Error("Unexpected execution error:", err)
-	}
-}
-
-func TestBasicAuthFail(t *testing.T) {
-	handler := http.HandlerFunc(AuthHandler)
-	server := httptest.NewServer(handler)
-	config := ParseConfig()
-	config.monit_scrape_uri = server.URL
-	config.monit_user = monitUser
-	config.monit_password = monitPassword + "qwe"
-	e, err := NewExporter(config)
-	if err != nil {
-		t.Error("Unexpected error during exporter creation")
-	}
-	err = e.scrape()
-	if err == nil {
-		t.Error("Unexpected execution success:")
+	expected := `
+# HELP monit_exporter_up Monit status availability
+# TYPE monit_exporter_up gauge
+monit_exporter_up 0
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(expected)); err != nil {
+		t.Fatalf("expected monit_exporter_up 0 on error, got: %v", err)
 	}
 }
